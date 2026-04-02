@@ -7,6 +7,16 @@ header_start:
     .long 0x100000000 - (0xe85250d6 + 0 + (header_end - header_start)) /* checksum */
 
     /* optional multiboot tags here */
+    .align 8
+framebuffer_tag_start:
+    .short 5 /* tag type: framebuffer */
+    .short 0 /* flags: optional */
+    .long framebuffer_tag_end - framebuffer_tag_start
+    .long 800 /* width */
+    .long 600 /* height */
+    .long 32  /* depth (bits per pixel) */
+framebuffer_tag_end:
+    .align 8
 
     /* end tag */
     .short 0
@@ -107,8 +117,21 @@ long_mode_start:
     mov %ax, %fs
     mov %ax, %gs
 
-    pop %rdi # magic
-    pop %rsi # info_ptr
+    /* Enable SSE instructions (CR0 & CR4) */
+    mov %cr0, %rax
+    and $0xFFFB, %ax      # Clear CR0.EM (bit 2)
+    or $0x2, %ax          # Set CR0.MP (bit 1)
+    mov %rax, %cr0
+
+    mov %cr4, %rax
+    or $(3 << 9), %ax     # Set CR4.OSFXSR (bit 9) and CR4.OSXMMEXCPT (bit 10)
+    mov %rax, %cr4
+
+    /* Pop the Multiboot parameters previously pushed as two 32-bit values */
+    pop %rax
+    mov %eax, %edi       # eax was pushed last (Multiboot magic)
+    shr $32, %rax
+    mov %eax, %esi       # ebx was pushed first (Multiboot info pointer)
 
     call kernel_main
 

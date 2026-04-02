@@ -2,18 +2,25 @@
 set -e
 
 echo "Building Kernel..."
-cargo build --target x86_64-os.json -Z build-std=core,alloc,compiler_builtins -Zjson-target-spec
+~/.cargo/bin/cargo build --target x86_64-os.json -Z build-std=core,alloc,compiler_builtins -Zjson-target-spec
 
 echo "Preparing ISO directory..."
 mkdir -p build/isodir/boot/grub
 cp target/x86_64-os/debug/kernel build/isodir/boot/kernel.bin
+
+echo "Building Userspace..."
+as user/init.S -o build/init.o
+ld -Ttext 0x80000000 build/init.o -o build/isodir/boot/initrd.elf
 
 cat > build/isodir/boot/grub/grub.cfg << EOF
 set timeout=0
 set default=0
 
 menuentry "OS2 Microkernel" {
+    insmod all_video
+    set gfxpayload=keep
     multiboot2 /boot/kernel.bin
+    module2 /boot/initrd.elf
     boot
 }
 EOF
@@ -30,5 +37,4 @@ echo "Booting OS2 in QEMU..."
 # Change to -vga std if you want to see the grub screen/future framebuffer.
 qemu-system-x86_64 \
     -cdrom build/os2.iso \
-    -serial stdio \
-    -d in_asm,int -D qemu.log # To debug if it crashes on boot
+    -serial stdio

@@ -15,31 +15,41 @@ lazy_static! {
             let stack_end = stack_start + STACK_SIZE as u64;
             stack_end
         };
+        tss.privilege_stack_table[0] = {
+            const K_STACK_SIZE: usize = 4096 * 5;
+            static mut K_STACK: [u8; K_STACK_SIZE] = [0; K_STACK_SIZE];
+            let k_stack_start = VirtAddr::from_ptr(&raw const K_STACK);
+            let k_stack_end = k_stack_start + K_STACK_SIZE as u64;
+            k_stack_end
+        };
         tss
     };
 }
 
 lazy_static! {
-    static ref GDT: (GlobalDescriptorTable, Selectors) = {
+    pub static ref GDT: (GlobalDescriptorTable, Selectors) = {
         let mut gdt = GlobalDescriptorTable::new();
-        let code_selector = gdt.append(Descriptor::kernel_code_segment());
+        let code_selector = gdt.append(Descriptor::kernel_code_segment());      
         let data_selector = gdt.append(Descriptor::kernel_data_segment());
+        let user_data_selector = gdt.append(Descriptor::user_data_segment());
+        let user_code_selector = gdt.append(Descriptor::user_code_segment());
         let tss_selector = gdt.append(Descriptor::tss_segment(&TSS));
-        (gdt, Selectors { code_selector, data_selector, tss_selector })
+        (gdt, Selectors { code_selector, data_selector, user_data_selector, user_code_selector, tss_selector })
     };
 }
 
-struct Selectors {
-    code_selector: SegmentSelector,
-    #[allow(dead_code)]
-    data_selector: SegmentSelector,
-    tss_selector: SegmentSelector,
+pub struct Selectors {
+    pub code_selector: SegmentSelector,
+    pub data_selector: SegmentSelector,
+    pub user_data_selector: SegmentSelector,
+    pub user_code_selector: SegmentSelector,
+    pub tss_selector: SegmentSelector,
 }
 
 pub fn init() {
     use x86_64::instructions::tables::load_tss;
     use x86_64::instructions::segmentation::{CS, Segment};
-    
+
     GDT.0.load();
     unsafe {
         CS::set_reg(GDT.1.code_selector);
