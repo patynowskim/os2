@@ -1,2 +1,5 @@
 build/
 target/
+qemu_serial.log
+qemu_out.log
+x86_64-user.json

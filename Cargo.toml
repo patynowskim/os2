@@ -1,6 +1,6 @@
 [workspace]
 members = [
-    "kernel",
+    "kernel", "user",
 ]
 exclude = []
 resolver = "2"

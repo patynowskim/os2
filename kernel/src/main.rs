@@ -18,6 +18,7 @@ pub mod keyboard;
 pub mod mouse;
 pub mod fs;
 pub mod elf;
+pub mod process;
 
 // We need an extern crate for the core allocator
 extern crate alloc;
@@ -28,7 +29,7 @@ global_asm!(include_str!("boot.s"), options(att_syntax));
 #[unsafe(no_mangle)]
 pub extern "C" fn kernel_main(magic: u32, _info_ptr: u32) -> ! {
     // Test serial port
-    serial_println!("Hello from OS2 Kernel over serial port!");
+    serial_println!("Hello from GFOS2 Kernel over serial port!");
 
     serial_println!("Initializing Architecture Foundation (GDT/IDT)...");
     arch::init();
@@ -125,83 +126,87 @@ pub extern "C" fn kernel_main(magic: u32, _info_ptr: u32) -> ! {
 
     // Spawn task 1: Syscall demo and Message producer
     executor.spawn(task::Task::new(async {
-        serial_println!("Task 1: I'm going to cause a software interrupt...");
-        unsafe { core::arch::asm!("int $0x80"); }
-        serial_println!("Task 1: Interrupt returned! Sending an IPC message...");
+        serial_println!("Task 1: Sending an IPC message...");
         ipc_demo::send("Hello from Task 1 via Async Channel!");
     }));
 
-    // Spawn task 2: Inter-Process Communication receiver
+    // Spawn task 2: Inter-Process Communication receiver & Window Manager Daemon
     executor.spawn(task::Task::new(async {
-        serial_println!("Task 2: Receiving message...");
-        let message = ipc_demo::receive().await;
-        serial_println!("Task 2: Received -> {}", message);
-    }));
-
-    // Spawn task 3: Interactive PC Keyboard Typist mapped to the GUI Desktop!
-    executor.spawn(task::Task::new(async {
-        serial_println!("Graphical Keyboard Driver listening...");
-
-        let mut x_pos = 10;
-        let mut y_pos = 10;
-
+        serial_println!("Task 2: Window Manager Daemon listening on KERNEL_IPC (PID 0)...");
         loop {
-            match keyboard::await_key().await {
-                pc_keyboard::DecodedKey::Unicode(character) => {
-                    serial_print!("{}", character); // Output to Serial Console first
-
-                    // Draw text inside Window 0
-                    if let Some(mut gui) = gui::GUI.try_lock() {
-                        if let Some(context) = gui.as_mut() {
-                            if character == '\n' {
-                                x_pos = 10;
-                                y_pos += 10; // next line
-                            } else {
-                                // We know "Terminal" is win_id 0
-                                let bg = 0xC0C0C0;
-                                if let Some(glyph) = font8x8::BASIC_FONTS.get(character) {
-                                    for (curr_y, row) in glyph.iter().enumerate() {
-                                        for curr_x in 0..8 {
-                                            let color = if (*row & (1 << curr_x)) != 0 { 0x000000 } else { bg };
-                                            context.draw_pixel_win(0, x_pos + curr_x, y_pos + curr_y, color);
+            let message = ipc_demo::KERNEL_IPC.receive().await;
+            if let Ok(s) = core::str::from_utf8(&message) {
+                if s.starts_with("WM:DRAW_RECT:") {
+                    // Primitive IPC drawing protocol -> WM:DRAW_RECT:x:y:w:h:color
+                    let parts: alloc::vec::Vec<&str> = s.split(':').collect();
+                    if parts.len() == 7 {
+                        if let (Ok(x), Ok(y), Ok(w), Ok(h), Ok(c)) = (
+                            parts[2].parse::<usize>(), parts[3].parse::<usize>(),
+                            parts[4].parse::<usize>(), parts[5].parse::<usize>(),
+                            parts[6].parse::<u32>()
+                        ) {
+                            if let Some(mut gui) = gui::GUI.try_lock() {
+                                if let Some(context) = gui.as_mut() {
+                                    for dy in 0..h {
+                                        for dx in 0..w {
+                                            context.draw_pixel_win(0, x + dx, y + dy, c);
                                         }
                                     }
+                                    context.render_compositor();
                                 }
-                                x_pos += 8; // Advance cursor!
-                                // For performance, we could just blit the character directly instead of redrawing everything,
-                                // but for now we redraw compositor.
-                                context.render_compositor();
                             }
                         }
                     }
+                } else {
+                    serial_println!("[KERNEL IPC DAEMON] Received from User Space: {}", s);
+                    let response = alloc::format!("Daemon Reply: I read '{}'", s);
+                    process::SCHEDULER.lock().send_ipc(1, response.into_bytes());
                 }
-                pc_keyboard::DecodedKey::RawKey(key) => {
-                    serial_print!("{:?}", key);
-                }
+            } else {
+                serial_println!("[KERNEL IPC DAEMON] Received Binary Payload: {} bytes", message.len());
             }
         }
     }));
 
-    // Spawn task 4: Mouse Driver rendering the cursor via Compositor
+    // Spawn task 3: Interactive PC Keyboard Typist mapped to the GUI Desktop!
     executor.spawn(task::Task::new(async {
-        serial_println!("Mouse Driver listening...");
+        serial_println!("Graphical Keyboard Driver routing to PID 1...");
+
         loop {
-            let (dx, dy, left, _right, _mid) = mouse::MOUSE_QUEUE.receive().await;
+            match keyboard::await_key().await {
+                pc_keyboard::DecodedKey::Unicode(character) => {
+                    let mut b = [0; 4];
+                    let s = character.encode_utf8(&mut b);
+                    process::SCHEDULER.lock().send_ipc(1, alloc::vec::Vec::from(s.as_bytes()));
+                }
+                pc_keyboard::DecodedKey::RawKey(key) => {}
+            }
+        }
+    }));
 
-            let color = if left { 0xFF0000 } else { 0xFFFFFF };
+    // Unified Mouse Driver Task: Updates Kernel Cursor & Routes Input to User Space
+    executor.spawn(task::Task::new(async {
+        serial_println!("Graphical Mouse Driver initialized...");
+        loop {
+            let (dx, dy, l, r, m) = mouse::MOUSE_QUEUE.receive().await;
 
-            // Lock and update the cursor position
-            let mut mx = mouse::MOUSE_X.lock();
-            let mut my = mouse::MOUSE_Y.lock();
+            let color = if l { 0xFF0000 } else { 0xFFFFFF };
 
-            *mx = (*mx + dx).clamp(0, 799);
-            *my = (*my + dy).clamp(0, 599);
+            {
+                let mut mx = mouse::MOUSE_X.lock();
+                let mut my = mouse::MOUSE_Y.lock();
+                *mx = (*mx + dx).clamp(0, 799);
+                *my = (*my + dy).clamp(0, 599);
 
-            if let Some(mut gui) = gui::GUI.try_lock() {
-                if let Some(context) = gui.as_mut() {
-                    context.update_mouse_pos(*mx as usize, *my as usize, color);
+                if let Some(mut gui) = gui::GUI.try_lock() {
+                    if let Some(context) = gui.as_mut() {
+                            context.update_mouse_pos(*mx as usize, *my as usize, color);
+                    }
                 }
             }
+
+            let msg = alloc::format!("WM_MOUSE:{}:{}:{}:{}:{}", dx, dy, l as u8, r as u8, m as u8);
+            process::SCHEDULER.lock().send_ipc(1, msg.into_bytes());
         }
     }));
 
@@ -210,32 +215,36 @@ pub extern "C" fn kernel_main(magic: u32, _info_ptr: u32) -> ! {
         if let Some(rd) = ramdisk.as_ref() {
             if let Some(elf_data) = rd.read_file("/raw") {
                 serial_println!("Found ELF binary in RAM Disk! Size: {} bytes", elf_data.len());
-                let entry = elf::load_elf(elf_data, &mut mapper, &mut frame_allocator).unwrap();
-                
-                let stack_addr = x86_64::VirtAddr::new(0x7FFFFFFF0000u64);
-                let stack_page = x86_64::structures::paging::Page::<x86_64::structures::paging::Size4KiB>::containing_address(stack_addr);
-                let stack_frame = frame_allocator.allocate_frame().unwrap();
-                let flags = x86_64::structures::paging::PageTableFlags::PRESENT 
-                          | x86_64::structures::paging::PageTableFlags::WRITABLE 
-                          | x86_64::structures::paging::PageTableFlags::USER_ACCESSIBLE;
-                
-                unsafe {
-                    match mapper.map_to(stack_page, stack_frame, flags, &mut frame_allocator) {
-                        Ok(tlb) => tlb.flush(),
-                        Err(x86_64::structures::paging::mapper::MapToError::PageAlreadyMapped(_)) => {
-                            mapper.update_flags(stack_page, flags).unwrap().flush();
+                let mut mapper_guard = mapper;
+                let mut frame_alloc_guard = frame_allocator;
+                let entry = elf::load_elf(elf_data, &mut mapper_guard, &mut frame_alloc_guard).unwrap();
+
+                let stack_end_addr = 0x7FFFFFFF0000u64;
+                for i in 0..16 {
+                    let page_addr = x86_64::VirtAddr::new(stack_end_addr - (i + 1) * 4096);
+                    let stack_page = x86_64::structures::paging::Page::<x86_64::structures::paging::Size4KiB>::containing_address(page_addr);
+                    let stack_frame = frame_alloc_guard.allocate_frame().unwrap();
+                    let flags = x86_64::structures::paging::PageTableFlags::PRESENT
+                              | x86_64::structures::paging::PageTableFlags::WRITABLE
+                              | x86_64::structures::paging::PageTableFlags::USER_ACCESSIBLE;
+
+                    unsafe {
+                        match mapper_guard.map_to(stack_page, stack_frame, flags, &mut frame_alloc_guard) {
+                            Ok(tlb) => tlb.flush(),
+                            Err(x86_64::structures::paging::mapper::MapToError::PageAlreadyMapped(_)) => {
+                                mapper_guard.update_flags(stack_page, flags).unwrap().flush();
+                            }
+                            Err(e) => panic!("Failed to map stack page: {:?}", e),
                         }
-                        Err(e) => panic!("Failed to map stack page: {:?}", e),
                     }
                 }
-                
+
                 serial_println!("ELF successfully mapped to Ring 3 (User Space) at {:#x}!", entry);
-                // unsafe {
-                //     elf::jump_to_userspace(entry, stack_addr.as_u64() + 4096);
-                // }
-                serial_println!("(Bypassed automatic jump into Ring 3 so the async Executor can start!)");
-            } else {
-                serial_println!("Failed to read /raw from RAM Disk!");
+
+                let (cr3, _) = x86_64::registers::control::Cr3::read();
+                let user_process = process::Process::new(entry, stack_end_addr - 8, cr3);
+                process::SCHEDULER.lock().add_process(user_process);
+                serial_println!("Added ELF to Scheduler.");
             }
         }
     }
@@ -251,6 +260,7 @@ pub mod ipc_demo {
 
     lazy_static! {
         pub static ref MSG_QUEUE: Channel<&'static str> = Channel::new(10);
+        pub static ref KERNEL_IPC: Channel<alloc::vec::Vec<u8>> = Channel::new(100);
     }
 
     pub fn send(msg: &'static str) {
@@ -269,3 +279,5 @@ fn panic(info: &PanicInfo) -> ! {
         x86_64::instructions::hlt();    
     }
 }
+
+
